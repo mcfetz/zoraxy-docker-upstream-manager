@@ -1,0 +1,128 @@
+name: build
+
+# Gebaut und veroeffentlicht wird auf Gitea (act_runner). GitHub hat seit der
+# Migration nur noch den PR-Build (.github/workflows/build.yml) — Dependabot
+# oeffnet PRs dort, geprueft wird der Go-Build auf GitHub.
+#
+# Release-Assets landen im Gitea-Release. Der Job nutzt das automatische
+# Job-Token (secrets.GITEA_TOKEN) mit `permissions: contents: write`
+# (contents umfasst code und releases in Gitea) — kein PAT-Secret noetig.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.goos }}-${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [linux, windows, darwin]
+        goarch: [amd64, arm64]
+        include:
+          - goos: linux
+            goarch: arm
+            goarm: "7"
+          - goos: linux
+            goarch: "386"
+          - goos: linux
+            goarch: mipsle
+          - goos: linux
+            goarch: riscv64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.22"
+          cache: true
+
+      - name: Build
+        run: |
+          mkdir -p dist
+          NAME="docker_upstream_manager_${{ matrix.goos }}_${{ matrix.goarch }}"
+          [ "${{ matrix.goos }}" = "windows" ] && NAME="$NAME.exe"
+          go build -trimpath -ldflags="-s -w" -o "dist/$NAME" .
+          echo "artifact=$NAME" >> "$GITHUB_ENV"
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/${{ env.artifact }}
+          if-no-files-found: error
+
+  release:
+    name: publish release assets
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Assets in das Gitea-Release laden
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, urllib.error, urllib.request
+
+          server, repo, tag = os.environ["SERVER"].rstrip("/"), os.environ["REPO"], os.environ["TAG"]
+          base = f"{server}/api/v1/repos/{repo}"
+          headers = {"Authorization": f"token {os.environ['GITEA_TOKEN']}"}
+
+          def call(method, url, data=None, extra=None):
+              h = dict(headers)
+              if extra:
+                  h.update(extra)
+              req = urllib.request.Request(url, data=data, method=method, headers=h)
+              try:
+                  with urllib.request.urlopen(req) as r:
+                      return json.loads(r.read().decode() or "null")
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return None
+                  raise
+
+          rel = call("GET", f"{base}/releases/tags/{tag}")
+          if rel is None:
+              body = json.dumps({"tag_name": tag, "name": tag, "body": f"Automatisch gebaut auf Gitea fuer {tag}."}).encode()
+              rel = call("POST", f"{base}/releases", body, {"Content-Type": "application/json"})
+              print(f"Release {tag} angelegt (id {rel['id']})")
+          rid = rel["id"]
+
+          existing = {a["name"]: a["id"] for a in (call("GET", f"{base}/releases/{rid}/assets") or [])}
+          for f in sorted(pathlib.Path("dist").iterdir()):
+              if not f.is_file():
+                  continue
+              if f.name in existing:
+                  call("DELETE", f"{base}/releases/{rid}/assets/{existing[f.name]}")
+              boundary = "----zoraxy" + os.urandom(8).hex()
+              payload = (
+                  f"--{boundary}\r\n"
+                  f'Content-Disposition: form-data; name="attachment"; filename="{f.name}"\r\n'
+                  "Content-Type: application/octet-stream\r\n\r\n"
+              ).encode() + f.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+              call("POST", f"{base}/releases/{rid}/assets?name={f.name}", payload,
+                   {"Content-Type": f"multipart/form-data; boundary={boundary}"})
+              print(f"hochgeladen: {f.name} ({f.stat().st_size} Bytes)")
+          PY
