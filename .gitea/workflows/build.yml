@@ -4,6 +4,11 @@ name: build
 # Migration nur noch den PR-Build (.github/workflows/build.yml) — Dependabot
 # oeffnet PRs dort, geprueft wird der Go-Build auf GitHub.
 #
+# Ein Job, kein Matrix-Job: auf dem act_runner kostet jeder Job einen eigenen
+# Container plus Toolchain-Download, und actions/setup-go@v7 bricht dort nach
+# dem Entpacken ab (`/bin/sh: 1: version: not found`, Lauf 1386 am 27.12.2026).
+# Go kommt deshalb aus dem offiziellen Tarball, die Ziele baut eine Schleife.
+#
 # Release-Assets landen im Gitea-Release. Der Job nutzt das automatische
 # Job-Token (secrets.GITEA_TOKEN) mit `permissions: contents: write`
 # (contents umfasst code und releases in Gitea) — kein PAT-Secret noetig.
@@ -19,64 +24,43 @@ permissions:
 
 jobs:
   build:
-    name: ${{ matrix.goos }}-${{ matrix.goarch }}
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        goos: [linux, windows, darwin]
-        goarch: [amd64, arm64]
-        include:
-          - goos: linux
-            goarch: arm
-            goarm: "7"
-          - goos: linux
-            goarch: "386"
-          - goos: linux
-            goarch: mipsle
-          - goos: linux
-            goarch: riscv64
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v7
-        with:
-          go-version: "1.22"
-          cache: true
-
-      - name: Build
+      - name: Go bereitstellen
         run: |
+          set -euo pipefail
+          GOVER=1.22.12
+          curl -fsSL "https://go.dev/dl/go${GOVER}.linux-amd64.tar.gz" -o /tmp/go.tgz
+          mkdir -p "$HOME/.local"
+          tar -C "$HOME/.local" -xzf /tmp/go.tgz
+          echo "$HOME/.local/go/bin" >> "$GITHUB_PATH"
+
+      - name: Build (alle Ziele)
+        run: |
+          set -euo pipefail
           mkdir -p dist
-          NAME="docker_upstream_manager_${{ matrix.goos }}_${{ matrix.goarch }}"
-          [ "${{ matrix.goos }}" = "windows" ] && NAME="$NAME.exe"
-          go build -trimpath -ldflags="-s -w" -o "dist/$NAME" .
-          echo "artifact=$NAME" >> "$GITHUB_ENV"
-        env:
-          CGO_ENABLED: "0"
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          GOARM: ${{ matrix.goarm }}
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.goos }}-${{ matrix.goarch }}
-          path: dist/${{ env.artifact }}
-          if-no-files-found: error
-
-  release:
-    name: publish release assets
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
+          build() {
+            local goos="$1" goarch="$2" goarm="$3" suffix="$4"
+            GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=0 \
+              go build -trimpath -ldflags="-s -w" \
+              -o "dist/docker_upstream_manager_${goos}_${goarch}${suffix}" .
+          }
+          build linux  amd64 ""  ""
+          build linux  arm64 ""  ""
+          build linux  arm   "7" ""
+          build linux  386   ""  ""
+          build linux  mipsle "" ""
+          build linux  riscv64 "" ""
+          build darwin amd64 ""  ""
+          build darwin arm64 ""  ""
+          build windows amd64 "" ".exe"
+          build windows arm64 "" ".exe"
+          ls -l dist
 
       - name: Assets in das Gitea-Release laden
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
           SERVER: ${{ github.server_url }}
